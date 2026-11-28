@@ -5,6 +5,7 @@ Released under Apache 2.0 license as described in the file LICENSE.
 import Html.Error
 import Html.Types
 import Html.TreeBuilder
+import Html.Query
 import Html.Emit
 
 namespace Html
@@ -155,17 +156,70 @@ private def isAttrAllowedForTag (policy : SanitizePolicy) (tagLower attrLower : 
   else if policy.allowDataAttrs && attrLower.startsWith "data-" then
     true
   else
-    match policy.tagAttrs.find? (fun (t, _) => asciiLower t == tagLower) with
-    | some (_, allowed) => allowed.any (fun a => asciiLower a == attrLower)
-    | none => false
+    policy.tagAttrs.any fun (t, allowed) =>
+      asciiLower t == tagLower && allowed.any (fun a => asciiLower a == attrLower)
+
+private def isAsciiWs (c : Char) : Bool :=
+  c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\x0C'
+
+private def splitAsciiWs (s : String) : List String :=
+  let rec go : List Char → List Char → List String → List String
+    | [], cur, acc =>
+      let acc' := if cur.isEmpty then acc else String.ofList cur.reverse :: acc
+      acc'.reverse
+    | c :: rest, cur, acc =>
+      if isAsciiWs c then
+        if cur.isEmpty then go rest [] acc
+        else go rest [] (String.ofList cur.reverse :: acc)
+      else
+        go rest (c :: cur) acc
+  go s.toList [] []
 
 private def ensureRelTokens (existing : String) : String :=
-  let tokens := (existing.splitOn " ").filter fun t => !t.isEmpty
+  -- Split on all ASCII whitespace and strip any explicit `opener` token
+  let tokens := (splitAsciiWs existing).filter fun t => asciiLower t != "opener"
   let hasNoOpener := tokens.any fun t => asciiLower t == "noopener"
   let hasNoReferrer := tokens.any fun t => asciiLower t == "noreferrer"
   let t1 := if hasNoOpener then tokens else tokens ++ ["noopener"]
   let t2 := if hasNoReferrer then t1 else t1 ++ ["noreferrer"]
   String.intercalate " " t2
+
+private def sanitizeSrcset (policy : SanitizePolicy) (raw : String) : Option String :=
+  let cands := Query.parseSrcsetCandidates raw
+  let safe := cands.foldl (fun acc (url, desc) =>
+    if isSafeUrl policy url then
+      let entry := if desc.isEmpty then url else url ++ " " ++ desc
+      acc.push entry
+    else acc
+  ) #[]
+  if safe.isEmpty then none else some (String.intercalate ", " safe.toList)
+
+private def sanitizePing (policy : SanitizePolicy) (raw : String) : Option String :=
+  let safe := (splitAsciiWs raw).filter (isSafeUrl policy)
+  if safe.isEmpty then none else some (String.intercalate " " safe)
+
+/-- Neutralize HTML5 comment breakout sequences (`>`, `->`, `-->`, `--!>`, trailing `-`)
+    so preserved comments (`stripComments := false`) can NEVER close `<!-- ... -->` early. -/
+private def sanitizeCommentData (s : String) : String :=
+  let escaped := s.foldl (fun acc c =>
+    match c with
+    | '>' => acc ++ "&gt;"
+    | _ => acc.push c
+  ) ""
+  let trimmedRev := escaped.toList.reverse.dropWhile fun c => c == '-' || c == '!'
+  String.ofList trimmedRev.reverse
+
+private def sanitizeDocType (dt : DocType) : DocType :=
+  let safeName := match dt.name with
+    | some n =>
+      let clean := n.trimAscii.copy
+      if !clean.isEmpty && clean.all (fun c =>
+          ('a' ≤ c && c ≤ 'z') || ('A' ≤ c && c ≤ 'Z') || ('0' ≤ c && c ≤ '9')) then
+        clean
+      else
+        "html"
+    | none => "html"
+  { name := some safeName, publicId := none, systemId := none, forceQuirks := false }
 
 private def sanitizeAttrs (policy : SanitizePolicy) (tagLower : String) (attrs : Array Attr) :
     Array Attr :=
@@ -177,6 +231,14 @@ private def sanitizeAttrs (policy : SanitizePolicy) (tagLower : String) (attrs :
       -- Hard-block all event handlers (on*) and srcdoc regardless of policy
       if aname.startsWith "on" || aname == "srcdoc" then acc
       else if !isAttrAllowedForTag policy tagLower aname then acc
+      else if aname == "srcset" then
+        match sanitizeSrcset policy a.value with
+        | some clean => acc.push { name := aname, value := clean, ns := none }
+        | none => acc
+      else if aname == "ping" then
+        match sanitizePing policy a.value with
+        | some clean => acc.push { name := aname, value := clean, ns := none }
+        | none => acc
       else if isUrlAttr aname && !isSafeUrl policy a.value then acc
       else acc.push { name := aname, value := a.value, ns := none }
   ) #[]
@@ -210,7 +272,8 @@ private def sanitizeNodesArr (policy : SanitizePolicy) (nodes : Array Node) (i :
   if h : i < nodes.size then
     let acc' := match heq : nodes[i] with
       | .text s => acc.push (.text s)
-      | .comment s => if policy.stripComments then acc else acc.push (.comment s)
+      | .comment s =>
+        if policy.stripComments then acc else acc.push (.comment (sanitizeCommentData s))
       | .doctype _ => acc
       | .element el =>
         have _ := sizeOf_children_lt nodes i h el heq
@@ -246,8 +309,9 @@ private def sanitizeDocShell (policy : SanitizePolicy) (nodes : Array Node) (i :
     (acc : Array Node) : Array Node :=
   if h : i < nodes.size then
     let acc' := match heq : nodes[i] with
-      | .doctype dt => acc.push (.doctype dt)
-      | .comment s => if policy.stripComments then acc else acc.push (.comment s)
+      | .doctype dt => acc.push (.doctype (sanitizeDocType dt))
+      | .comment s =>
+        if policy.stripComments then acc else acc.push (.comment (sanitizeCommentData s))
       | .text s => acc.push (.text s)
       | .element el =>
         have _ := sizeOf_children_lt nodes i h el heq

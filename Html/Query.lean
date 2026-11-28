@@ -247,7 +247,7 @@ private structure ComplexSelector where
 
 private def isIdentChar (c : Char) : Bool :=
   ('a' ≤ c && c ≤ 'z') || ('A' ≤ c && c ≤ 'Z') || ('0' ≤ c && c ≤ '9') ||
-  c == '-' || c == '_' || c == ':'
+  c == '-' || c == '_' || c == ':' || c.toNat >= 0x80
 
 private def skipWs (cs : List Char) : List Char :=
   cs.dropWhile isAsciiWs
@@ -292,7 +292,11 @@ private def parseAttrSelector (cs : List Char) : Except HtmlError (SimpleSelecto
             if c == ']' || isAsciiWs c then (String.ofList acc.reverse, c :: tl)
             else readBare tl (c :: acc)
           | [], acc => (String.ofList acc.reverse, [])
-        .ok (readBare cs4 [])
+        let (bareVal, afterBare) := readBare cs4 []
+        if bareVal.isEmpty then
+          .error (HtmlError.mkAt .decode {} "expected attribute value after '='")
+        else
+          .ok (bareVal, afterBare)
     match skipWs cs5 with
     | ']' :: after => return (.attrEq name val, after)
     | _ => throw (HtmlError.mkAt .decode {} "expected ']' closing attribute selector")
@@ -431,14 +435,57 @@ def select (nodes : Array Node) (selector : String) : Except HtmlError (Array El
 
 /-! #### Link & Heading Extraction -/
 
+/-- Parse an HTML `srcset` attribute per WHATWG §4.8.4.2.1, returning `(url, descriptor)` pairs.
+    Preserves commas embedded inside URLs (such as Cloudinary CDN transforms and `data:` URIs). -/
+def parseSrcsetCandidates (srcset : String) : Array (String × String) :=
+  let rec skipLead : List Char → List Char
+    | c :: rest => if isAsciiWs c || c == ',' then skipLead rest else c :: rest
+    | [] => []
+  let rec takeUrl : List Char → List Char → List Char × List Char
+    | c :: rest, acc =>
+      if isAsciiWs c then (acc.reverse, c :: rest)
+      else takeUrl rest (c :: acc)
+    | [], acc => (acc.reverse, [])
+  let rec stripTrailingCommas (rev : List Char) : List Char × Bool :=
+    match rev with
+    | ',' :: rest =>
+      let (stripped, _) := stripTrailingCommas rest
+      (stripped, true)
+    | other => (other, false)
+  let rec takeDescriptor : List Char → Bool → List Char → String × List Char
+    | [], _, acc => ((String.ofList acc.reverse).trimAscii.copy, [])
+    | c :: rest, inParens, acc =>
+      if !inParens && c == ',' then
+        ((String.ofList acc.reverse).trimAscii.copy, rest)
+      else if c == '(' then
+        takeDescriptor rest true (c :: acc)
+      else if c == ')' then
+        takeDescriptor rest false (c :: acc)
+      else
+        takeDescriptor rest inParens (c :: acc)
+  let rec loop (cs : List Char) (acc : Array (String × String)) (fuel : Nat) :
+      Array (String × String) :=
+    match fuel with
+    | 0 => acc
+    | fuel' + 1 =>
+      match skipLead cs with
+      | [] => acc
+      | cs1 =>
+        let (urlChars, afterUrl) := takeUrl cs1 []
+        let (cleanRev, hadTrailingComma) := stripTrailingCommas urlChars.reverse
+        let url := String.ofList cleanRev.reverse
+        if hadTrailingComma then
+          let acc' := if url.isEmpty then acc else acc.push (url, "")
+          loop afterUrl acc' fuel'
+        else
+          let (desc, nextCs) := takeDescriptor afterUrl false []
+          let acc' := if url.isEmpty then acc else acc.push (url, desc)
+          loop nextCs acc' fuel'
+  let chars := srcset.toList
+  loop chars #[] (chars.length + 1)
+
 private def parseSrcsetUrls (srcset : String) : Array String :=
-  let candidates := srcset.splitOn ","
-  candidates.foldl (fun acc cand =>
-    let parts := splitAsciiWs cand
-    match parts[0]? with
-    | some url => if url.isEmpty then acc else acc.push url
-    | none => acc
-  ) #[]
+  (parseSrcsetCandidates srcset).map (·.1)
 
 private def extractLinksFromElem (el : Element) (acc : Array ExtractedLink) :
     Array ExtractedLink :=

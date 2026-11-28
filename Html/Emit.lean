@@ -288,35 +288,57 @@ private def parseAttrFromLean (k v : String) : Attr :=
   else
     { name := k, value := v, ns := none }
 
+private def isMathHtmlIntegrationPoint (tag : String) (attrs : Array (String × String)) : Bool :=
+  tag == "annotation-xml" &&
+  attrs.any fun (k, v) =>
+    asciiLower k == "encoding" &&
+    let lv := asciiLower v.trimAscii.copy
+    lv == "text/html" || lv == "application/xhtml+xml"
+
+private def hasSubstr (haystack needle : String) : Bool :=
+  (haystack.splitOn needle).length > 1
+
 mutual
 
-private def ofLeanHtmlArr (xs : Array Lean.Html) (i : Nat) (acc : Array Node) : Array Node :=
+private def ofLeanHtmlArr (parentNs : Namespace) (xs : Array Lean.Html) (i : Nat)
+    (acc : Array Node) : Array Node :=
   if h : i < xs.size then
-    ofLeanHtmlArr xs (i + 1) (acc ++ ofLeanHtml xs[i])
+    ofLeanHtmlArr parentNs xs (i + 1) (acc ++ ofLeanHtmlAux parentNs xs[i])
   else acc
 termination_by (sizeOf xs, xs.size - i)
 
-/-- Convert Lean core's `Lean.Html` into `Array Html.Node`. -/
-def ofLeanHtml : Lean.Html → Array Node
+private def ofLeanHtmlAux (parentNs : Namespace) : Lean.Html → Array Node
   | .text s => #[.text s]
   | .raw s =>
     if s.startsWith "<!--" && s.endsWith "-->" && s.length >= 7 then
-      #[.comment ((s.drop 4).dropEnd 3).copy]
+      let inner := ((s.drop 4).dropEnd 3).copy
+      if !hasSubstr inner "-->" then #[.comment inner] else #[.text s]
     else if s.startsWith "<!DOCTYPE " && s.endsWith ">" && s.length >= 11 then
-      let name := ((s.drop 10).dropEnd 1).copy.trimAscii.copy
-      #[.doctype { name := if name.isEmpty then none else some name }]
+      let inner := ((s.drop 10).dropEnd 1).copy
+      if !inner.contains '>' then
+        let name := inner.trimAscii.copy
+        #[.doctype { name := if name.isEmpty then none else some name }]
+      else
+        #[.text s]
     else
       #[.text s]
-  | .seq xs => ofLeanHtmlArr xs 0 #[]
+  | .seq xs => ofLeanHtmlArr parentNs xs 0 #[]
   | .element tag attrs body =>
     let ns :=
       if tag == "svg" then Namespace.svg
       else if tag == "math" then Namespace.mathml
-      else Namespace.html
+      else parentNs
+    let childNs :=
+      if ns == .svg && (tag == "foreignObject" || tag == "desc" || tag == "title") then
+        Namespace.html
+      else if ns == .mathml && isMathHtmlIntegrationPoint tag attrs then
+        Namespace.html
+      else
+        ns
     let htmlAttrs := attrs.map fun (k, v) =>
       if ns == .html then { name := k, value := v, ns := none : Attr }
       else parseAttrFromLean k v
-    let kids := ofLeanHtml body
+    let kids := ofLeanHtmlAux childNs body
     if ns == .html && asciiLower tag == "template" then
       #[.element { tag, ns, attrs := htmlAttrs, children := #[], templateContent := some kids }]
     else
@@ -324,5 +346,10 @@ def ofLeanHtml : Lean.Html → Array Node
 termination_by h => (sizeOf h, 0)
 
 end
+
+/-- Convert Lean core's `Lean.Html` into `Array Html.Node`, preserving SVG/MathML namespaces,
+    HTML integration points (`foreignObject`/`desc`/`title`/`annotation-xml`), and foreign attributes. -/
+def ofLeanHtml (h : Lean.Html) : Array Node :=
+  ofLeanHtmlAux .html h
 
 end Html.Emit

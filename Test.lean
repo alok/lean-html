@@ -360,6 +360,82 @@ def testEmitAndInterop : TestM Unit := do
   let err := HtmlError.mkAt .limit { line := 1, col := 3 } "limit hit"
   check "HtmlError.pretty" (hasSubstr (err.pretty (some "<a></a>") (some "in.html")) "in.html:1:3")
 
+  -- Regression tests for verifier #57 findings:
+  -- 1. SVG/MathML + HTML integration point Lean.Html round-trip & merged raw comments
+  let svgNode := elem "svg" #[attr "viewBox" "0 0 10 10"] #[
+    elem "a" #[attr "href" "#x" (some "xlink")] #[
+      elem "circle" #[attr "r" "5"] #[] .svg
+    ] .svg,
+    elem "foreignObject" #[] #[
+      elem "p" #[attr "class" "in-fo"] #[text "hi"]
+    ] .svg
+  ] .svg
+  checkEq "Lean.Html SVG + foreignObject round-trip"
+    (Emit.ofLeanHtml (Emit.nodeToLeanHtml svgNode)) #[svgNode]
+  let mathNode := elem "math" #[] #[
+    elem "mi" #[attr "lang" "en" (some "xml")] #[text "x"] .mathml
+  ] .mathml
+  checkEq "Lean.Html MathML round-trip"
+    (Emit.ofLeanHtml (Emit.nodeToLeanHtml mathNode)) #[mathNode]
+  checkEq "ofLeanHtml rejects merged raw comments"
+    (Emit.ofLeanHtml (.raw "<!--a--><!--b-->")) #[.text "<!--a--><!--b-->"]
+
+  -- 2. Sanitize: comment breakout (stripComments := false), DOCTYPE breakout, srcset/ping, rel tokens
+  let keepCommentsPol := { Sanitize.defaultPolicy with stripComments := false }
+  for badCmt in ["><script>alert(1)</script>", "-><script>alert(1)</script>",
+                 "--><script>alert(1)</script>", "--!><script>alert(1)</script>"] do
+    let out := Emit.emitNodes (Sanitize.sanitizeNodes keepCommentsPol #[comment badCmt])
+    check s!"comment breakout neutralized ({badCmt.take 4})"
+      (out.startsWith "<!--" && out.endsWith "-->" && !hasSubstr out "<script>") out
+  let evilDoctypeDoc : Document := {
+    children := #[
+      .doctype { name := some "html><script>alert(1)</script>" },
+      elem "html" #[] #[elem "head" #[] #[], elem "body" #[] #[elem "p" #[] #[text "ok"]]]
+    ]
+  }
+  let cleanDtHtml := Emit.emitDocument (Sanitize.sanitizeDocument Sanitize.defaultPolicy evilDoctypeDoc)
+  check "DOCTYPE breakout neutralized"
+    (cleanDtHtml.startsWith "<!DOCTYPE html>" && !hasSubstr cleanDtHtml "<script>") cleanDtHtml
+  let customUrlPol : SanitizePolicy := {
+    Sanitize.defaultPolicy with
+    tagAttrs := Sanitize.defaultPolicy.tagAttrs ++ #[
+      ("img", #["src", "srcset", "alt"]),
+      ("a", #["href", "rel", "target", "ping"])
+    ]
+  }
+  let customClean := Emit.emitNodes (Sanitize.sanitizeNodes customUrlPol #[
+    elem "img" #[attr "srcset" "javascript:alert(1) 1x, https://cdn.example.com/w_400,q_auto/a.jpg 2x"] #[],
+    elem "a" #[attr "href" "https://alok.blog/", attr "ping" "javascript:alert(1)\thttps://alok.blog/ping", attr "target" "_blank", attr "rel" "nofollow\tnoopener"] #[text "p"],
+    elem "a" #[attr "href" "https://alok.blog/", attr "target" "_blank", attr "rel" "opener"] #[text "o"]
+  ])
+  check "custom srcset filters javascript: and keeps comma CDN URL"
+    (!hasSubstr customClean "javascript:" && hasSubstr customClean "https://cdn.example.com/w_400,q_auto/a.jpg 2x")
+    customClean
+  check "custom ping filters javascript: and keeps https"
+    (hasSubstr customClean "ping=\"https://alok.blog/ping\"") customClean
+  check "rel handles tab whitespace without duplicating noopener"
+    (hasSubstr customClean "rel=\"nofollow noopener noreferrer\"") customClean
+  check "rel strips opener when enforceNoOpener"
+    (hasSubstr customClean "rel=\"noopener noreferrer\"" && !hasSubstr customClean "rel=\"opener") customClean
+
+  -- 3. WHATWG §4.8.4.2.1 srcset parsing & CSS selector non-ASCII / empty unquoted attr
+  let cdnSrcset := "https://cdn.example.com/w_400,q_auto/pic.jpg 400w, https://cdn.example.com/w_800,q_auto/pic.jpg 800w"
+  let dataSrcset := "data:image/png;base64,iVBORw0KGgo= 1x, https://example.com/a.png 2x"
+  let srcsetLinks := Query.extractLinks #[
+    elem "img" #[attr "srcset" cdnSrcset] #[],
+    elem "source" #[attr "srcset" dataSrcset] #[]
+  ]
+  checkEq "WHATWG srcset comma URL count" srcsetLinks.size 4
+  checkEq "WHATWG srcset CDN url 1" srcsetLinks[0]!.url "https://cdn.example.com/w_400,q_auto/pic.jpg"
+  checkEq "WHATWG srcset CDN url 2" srcsetLinks[1]!.url "https://cdn.example.com/w_800,q_auto/pic.jpg"
+  checkEq "WHATWG srcset data URI" srcsetLinks[2]!.url "data:image/png;base64,iVBORw0KGgo="
+  checkEq "WHATWG srcset after data URI" srcsetLinks[3]!.url "https://example.com/a.png"
+  let uniDom : Array Node := #[elem "div" #[attr "id" "café", attr "class" "日本語", attr "data-empty" ""] #[]]
+  match Query.select uniDom "#café.日本語[data-empty=\"\"]" with
+  | .ok els => checkEq "CSS selector non-ASCII id/class + empty quoted attr" els.size 1
+  | .error e => check "CSS selector non-ASCII" false (toString e)
+  check "CSS selector rejects empty unquoted [attr=]" (isErr (Query.select uniDom "[data-empty=]"))
+
 def main : IO UInt32 := do
   let (_, st) ← (do
     testQueryAndIdAllocator
