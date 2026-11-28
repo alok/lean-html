@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install elan and Lean toolchain
+        run: |
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Verify toolchain
+        run: lean --version
+
+      - name: Build library, CLI, and test executable
+        run: lake build Html html-cli htmlTest
+
+      - name: Run unit and integration test suite
+        run: lake test
+
+      - name: Verify zero sorry, noncomputable, unsafe, or custom axioms
+        run: |
+          ! grep -rnE '\b(sorry|noncomputable|unsafe|axiom)\b' Html.lean Html/ Main.lean Test.lean
+
+      - name: Smoke-test html-cli
+        run: |
+          printf '<p>Hello <b>World</b></p>' | .lake/build/bin/html-cli tree
+          printf '<p>Hi</p><script>alert(1)</script><img src=x onerror=alert(1)>' | .lake/build/bin/html-cli sanitize --fragment
+          printf '<a href="https://alok.blog/">Blog</a>' | .lake/build/bin/html-cli links
