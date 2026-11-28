@@ -1,0 +1,24 @@
+name = "html"
+version = "0.1.0"
+description = "Zero-dependency WHATWG HTML5 parser, DOM rewriter, XSS sanitizer, serializer, and link/ID toolkit for Lean 4"
+keywords = ["html", "html5", "whatwg", "parser", "dom", "sanitizer", "xss", "web"]
+license = "Apache-2.0"
+licenseFiles = ["LICENSE"]
+readmeFile = "README.md"
+reservoir = true
+defaultTargets = ["Html"]
+testDriver = "htmlTest"
+
+[leanOptions]
+autoImplicit = false
+
+[[lean_lib]]
+name = "Html"
+
+[[lean_exe]]
+name = "html-cli"
+root = "Main"
+
+[[lean_exe]]
+name = "htmlTest"
+root = "Test"
