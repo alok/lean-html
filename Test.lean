@@ -436,12 +436,160 @@ def testEmitAndInterop : TestM Unit := do
   | .error e => check "CSS selector non-ASCII" false (toString e)
   check "CSS selector rejects empty unquoted [attr=]" (isErr (Query.select uniDom "[data-empty=]"))
 
+/-! ### 5. End-to-End Integrated Parser + Query + Rewrite + Sanitize + Emit + DoS Tests -/
+
+def testEndToEnd : TestM Unit := do
+  -- 1. Real Html.parse: entities, Windows-1252, adoption agency, foster parenting, template, SVG/MathML
+  let docHtml :=
+    "<!DOCTYPE html><html><head><title>A &amp; B &#x80; &mdash;</title></head><body>" ++
+    "<p><b>1<i>2</b>3</i></p>" ++
+    "<table>foster<tr><td>cell</td></tr></table>" ++
+    "<template><span>inside</span></template>" ++
+    "<svg viewbox=\"0 0 10 10\"><lineargradient></lineargradient><a xlink:href=\"#x\"><circle r=\"4\"/></a></svg>" ++
+    "<math><mi definitionurl=\"https://example.com\">x</mi></math>" ++
+    "</body></html>"
+  match Html.parse docHtml with
+  | .error e => check "e2e Html.parse docHtml" false (toString e)
+  | .ok doc =>
+    let tree := Emit.renderHtml5libDocument doc
+    check "e2e Windows-1252 € and &mdash; decoded"
+      (hasSubstr tree "A & B € —") tree
+    check "e2e adoption agency splits <i> across <b>"
+      (hasSubstr tree "|       <b>\n|         \"1\"\n|         <i>\n|           \"2\"\n|       <i>\n|         \"3\"") tree
+    check "e2e foster parenting moves text before <table>"
+      (hasSubstr tree "|     \"foster\"\n|     <table>") tree
+    check "e2e <template> puts child in templateContent"
+      (hasSubstr tree "|     <template>\n|       content\n|         <span>") tree
+    check "e2e SVG camelCase tag/attr + xlink namespace"
+      (hasSubstr tree "viewBox=\"0 0 10 10\"" && hasSubstr tree "<svg linearGradient>" && hasSubstr tree "xlink href=\"#x\"") tree
+    check "e2e MathML definitionURL adjusted"
+      (hasSubstr tree "definitionURL=\"https://example.com\"") tree
+    -- Lean.Html round-trip on real parsed SVG + MathML nodes
+    let svgs := Query.byTag doc.children "svg"
+    checkEq "e2e found parsed svg" svgs.size 1
+    if h : 0 < svgs.size then
+      let svgNode := Node.element svgs[0]
+      checkEq "e2e Lean.Html round-trip on parsed SVG"
+        (Emit.ofLeanHtml (Emit.nodeToLeanHtml svgNode)) #[svgNode]
+
+  -- 2. Real Html.tokenize
+  match Html.tokenize "<a href='1'>hi&amp;</a>" with
+  | .ok toks =>
+    checkEq "e2e tokenize JSON"
+      (Emit.renderHtml5libTokensJson toks)
+      "[[\"StartTag\",\"a\",{\"href\":\"1\"}],[\"Character\",\"hi&\"],[\"EndTag\",\"a\"]]"
+  | .error e => check "e2e tokenize" false (toString e)
+
+  -- 3. End-to-end parse -> sanitize -> emit -> re-parse on raw OWASP XSS vectors
+  let rawXssVectors : List (String × String) := [
+    ("script", "<p>hi</p><script>alert(1)</script>"),
+    ("mixed-script", "<ScRiPt>alert(1)</ScRiPt>"),
+    ("nested-script", "<scr<script>ipt>alert(1)</scr</script>ipt>"),
+    ("img-onerror", "<img src=\"x\" onerror=\"alert(1)\">"),
+    ("svg-onload", "<svg onload=\"alert(1)\"><circle r=\"10\"/></svg>"),
+    ("js-tab-entity", "<a href=\"java&#x09;script:alert(1)\">click</a>"),
+    ("js-dec-entity", "<a href=\"&#106;&#97;vascript:alert(1)\">click</a>"),
+    ("vbscript", "<a href=\"vbscript:msgbox(1)\">click</a>"),
+    ("data-html", "<a href=\"data:text/html,<script>alert(1)</script>\">click</a>"),
+    ("iframe-srcdoc", "<iframe srcdoc=\"<script>alert(1)</script>\"></iframe>"),
+    ("object-embed", "<object data=\"javascript:alert(1)\"></object><embed src=\"evil.swf\">"),
+    ("style", "<style>body{background:url(\"javascript:alert(1)\")}</style><p>safe</p>"),
+    ("math-xlink", "<math><mi xlink:href=\"javascript:alert(1)\">x</mi></math>"),
+    ("form-action", "<form action=\"javascript:alert(1)\"><button formaction=\"javascript:alert(2)\">go</button></form>"),
+    ("details-ontoggle", "<details open ontoggle=\"alert(1)\"><summary>s</summary></details>"),
+    ("noscript-mxss", "<noscript><p title=\"</noscript><img src=x onerror=alert(1)>\"></noscript>")
+  ]
+  for (name, raw) in rawXssVectors do
+    match Html.sanitize raw with
+    | .error e => check s!"e2e sanitize {name}" false (toString e)
+    | .ok cleanHtml =>
+      match Html.parseFragment cleanHtml with
+      | .error e => check s!"e2e re-parse sanitized {name}" false (toString e)
+      | .ok reparsed =>
+        let badTags := Query.findAll reparsed fun el =>
+          el.ns != .html || ["script", "style", "iframe", "object", "embed", "form", "noscript"].contains el.tag
+        let badAttrs := Query.findAll reparsed fun el =>
+          el.attrs.any fun a =>
+            a.name.startsWith "on" || a.name == "srcdoc" ||
+            hasSubstr (a.value.toLower) "javascript:" || hasSubstr (a.value.toLower) "vbscript:"
+        check s!"e2e XSS neutralized after re-parse ({name})"
+          (badTags.isEmpty && badAttrs.isEmpty)
+          s!"clean={cleanHtml}"
+  match Html.sanitize "<p>Safe <b>bold</b> and <a href=\"https://alok.blog/\" target=\"_blank\">Alok</a></p>" with
+  | .ok clean =>
+    check "e2e sanitize preserves safe blog HTML + rel=noopener noreferrer"
+      (hasSubstr clean "<b>bold</b>" && hasSubstr clean "https://alok.blog/" && hasSubstr clean "noopener noreferrer")
+      clean
+  | .error e => check "e2e sanitize safe blog HTML" false (toString e)
+
+  -- 4. Realistic blog article: parse -> injectHeadingIds -> rewriteLinks -> extractLinks + CSS select
+  let blogHtml :=
+    "<article><h1>Intro</h1><h2>Intro</h2>" ++
+    "<p>Read <a class=\"ext\" href=\"/posts/lean\">Lean</a></p>" ++
+    "<img srcset=\"https://cdn.example.com/w_400,q_auto/fig.png 400w, https://cdn.example.com/w_800,q_auto/fig.png 800w\">" ++
+    "<svg viewBox=\"0 0 20 20\"><path d=\"M0 0\"/></svg><math><mi>x</mi></math></article>"
+  match Html.parseFragment blogHtml with
+  | .error e => check "e2e parse blogHtml" false (toString e)
+  | .ok frag =>
+    let (withIds, _) := Rewrite.injectHeadingIds frag
+    let rewritten := Rewrite.rewriteLinks (fun u => if u.startsWith "/" then "https://alok.blog" ++ u else u) withIds
+    let hs := Query.extractHeadings rewritten
+    checkEq "e2e blog heading 1 id" hs[0]!.id? (some "intro")
+    checkEq "e2e blog heading 2 unique id" hs[1]!.id? (some "intro-1")
+    let links := Query.extractLinks rewritten
+    checkEq "e2e blog rewritten link" links[0]!.url "https://alok.blog/posts/lean"
+    checkEq "e2e blog srcset url 1" links[1]!.url "https://cdn.example.com/w_400,q_auto/fig.png"
+    checkEq "e2e blog srcset url 2" links[2]!.url "https://cdn.example.com/w_800,q_auto/fig.png"
+    match Query.select rewritten "article > p a.ext" with
+    | .ok matched => checkEq "e2e blog CSS select" matched.size 1
+    | .error e => check "e2e blog CSS select" false (toString e)
+
+  -- 5. End-to-end DoS limits & invalid UTF-8 handling
+  let unclosed10k := String.join (List.replicate 10000 "<div>")
+  match Html.parse unclosed10k with
+  | .error e => checkEq "e2e 10k unclosed <div> returns .limit" e.kind .limit
+  | .ok _ => check "e2e 10k unclosed <div> blocked" false
+
+  let aaaBomb := String.join (List.replicate 150 "<b><i><u>") ++ "x" ++ String.join (List.replicate 150 "</b></i></u>")
+  check "e2e adoption-agency bomb handled safely" (Html.parse aaaBomb).isOk
+
+  let deepTable := String.join (List.replicate 500 "<table><tr><td>") ++ "x"
+  match Html.parse deepTable with
+  | .error e => checkEq "e2e 500-deep <table> returns .limit" e.kind .limit
+  | .ok _ => check "e2e 500-deep <table> blocked" false
+
+  let manyAttrs := "<div " ++ String.join ((List.range 2000).map fun i => s!"a{i}=\"1\" ") ++ "></div>"
+  match Html.parse manyAttrs with
+  | .error e => checkEq "e2e 2000 attrs returns .limit" e.kind .limit
+  | .ok _ => check "e2e 2000 attrs blocked" false
+
+  match Html.parseBytes (ByteArray.mk #[0x3C, 0x70, 0x3E, 0xFF, 0x3C, 0x2F, 0x70, 0x3E]) with
+  | .ok doc => check "e2e invalid UTF-8 replaced with U+FFFD" (hasSubstr (Query.textContent doc.children) "\uFFFD")
+  | .error e => check "e2e invalid UTF-8 handled" false (toString e)
+
+  -- 6. Two WHATWG edge cases where lean-html strictly conforms (and beats parse5 8.1.1!):
+  -- (a) WHATWG §13.2.5.42: CDATA section inside MathML text integration point <mo>
+  match Html.parse "<math><mo><![CDATA[abc]]></mo></math>" with
+  | .ok doc =>
+    let tree := Emit.renderHtml5libDocument doc
+    check "e2e WHATWG MathML <mo> CDATA parses as text"
+      (hasSubstr tree "|       <math mo>\n|         \"abc\"") tree
+  | .error e => check "e2e WHATWG MathML CDATA" false (toString e)
+
+  -- (b) WHATWG §13.4 Step 4: <noscript> fragment with scriptingEnabled := false parses HTML markup
+  match Html.parseFragment "<p>hi</p>" { tag := "noscript", ns := .html } { scriptingEnabled := false } with
+  | .ok nodes =>
+    checkEq "e2e WHATWG noscript fragment (script-off) parses <p>"
+      (Emit.renderHtml5libFragment nodes) "| <p>\n|   \"hi\""
+  | .error e => check "e2e WHATWG noscript fragment" false (toString e)
+
 def main : IO UInt32 := do
   let (_, st) ← (do
     testQueryAndIdAllocator
     testRewrite
     testSanitize
     testEmitAndInterop
+    testEndToEnd
   ).run {}
   for f in st.failures do
     IO.eprintln f
