@@ -594,22 +594,26 @@ private def handleInBody (st : TBState) (tok : Token) : Except HtmlError StepRes
     let (_, st2) ← st1.insertHtmlElement name attrs
     return .done st2
   | .endTag name =>
-    -- "Any other end tag" in `inBody`
-    let mut s := st
-    let mut i := s.openElements.size
-    while i > 0 do
-      i := i - 1
-      let nid := s.openElements[i]!
-      if s.isHtmlTag nid name then
-        s := s.generateImpliedEndTags (some name)
-        while !s.openElements.isEmpty do
-          let top := s.openElements.back!
-          s := s.popOpen
-          if top == nid then break
-        return .done s
-      else if isSpecialElement (s.elemTag nid) (s.elemNs nid) then
-        return .done s
-    return .done s
+    -- "Any other end tag" in `inBody` (read-only search first so `st` stays RC == 1!)
+    let targetId? : Option NodeId := Id.run do
+      let mut i := st.openElements.size
+      while i > 0 do
+        i := i - 1
+        let nid := st.openElements[i]!
+        if st.isHtmlTag nid name then
+          return some nid
+        else if isSpecialElement (st.elemTag nid) (st.elemNs nid) then
+          return none
+      return none
+    match targetId? with
+    | some nid =>
+      let mut s := st.generateImpliedEndTags (some name)
+      while !s.openElements.isEmpty do
+        let top := s.openElements.back!
+        s := s.popOpen
+        if top == nid then break
+      return .done s
+    | none => return .done st
 
 /-- §13.2.6.4.8 The "text" insertion mode. -/
 private def handleText (st : TBState) (tok : Token) : Except HtmlError StepResult := do
@@ -1137,27 +1141,33 @@ private def handleForeignContent (st : TBState) (tok : Token) : Except HtmlError
         s := s.popOpen
     return .reprocessAs s.mode s
   | .endTag name =>
-    let mut i := st.openElements.size
-    if i == 0 then return .done st
-    i := i - 1
-    let mut first := true
-    while true do
-      let nid := st.openElements[i]!
-      if !first && st.elemNs nid == .html then
-        return .reprocessAs st.mode st
-      first := false
-      if (st.elemTag nid).toLower == name then
-        -- Pop up to and including `nid`
-        let mut s := st
-        while !s.openElements.isEmpty do
-          let top := s.openElements.back!
-          s := s.popOpen
-          if top == nid then break
-        return .done s
-      if i == 0 then
-        return .done st
+    -- Read-only search first so `st` keeps RC == 1 across foreign end tags!
+    let action : Option (Option NodeId) := Id.run do
+      let mut i := st.openElements.size
+      if i == 0 then return none
       i := i - 1
-    return .done st
+      let mut first := true
+      while true do
+        let nid := st.openElements[i]!
+        if !first && st.elemNs nid == .html then
+          return some none -- reprocess as HTML
+        first := false
+        if (st.elemTag nid).toLower == name then
+          return some (some nid) -- pop up to and including `nid`
+        if i == 0 then
+          return none
+        i := i - 1
+      return none
+    match action with
+    | none => return .done st
+    | some none => return .reprocessAs st.mode st
+    | some (some nid) =>
+      let mut s := st
+      while !s.openElements.isEmpty do
+        let top := s.openElements.back!
+        s := s.popOpen
+        if top == nid then break
+      return .done s
   | .eof => return .reprocessAs st.mode st
 
 /-- Dispatch a single step for a specific HTML insertion mode. -/
@@ -1188,48 +1198,98 @@ private def stepHtmlMode (mode : InsertionMode) (st : TBState) (tok : Token) :
   | .afterAfterBody => handleAfterAfterBody st tok
   | .afterAfterFrameset => handleAfterAfterFrameset st tok
 
-/-- Dispatch one token through the tree builder (handling all `reprocess` transitions cleanly).
-    Returns `(shouldStop, newState)`. -/
-private def dispatchToken (stInit : TBState) (tok : Token) : Except HtmlError (Bool × TBState) := do
-  let mut st := stInit
-  let mut forceMode : Option InsertionMode := none
-  let mut guard : Nat := 0
-  while guard < 128 do
-    guard := guard + 1
+/-- Tail-recursive token dispatcher (strictly Perceus RC-1 linear in `st` — zero `while`+`return` state retention!). -/
+private def dispatchTokenLoop (st : TBState) (tok : Token) (forceMode : Option InsertionMode) :
+    Nat → Except HtmlError (Bool × TBState)
+  | 0 => pure (false, st)
+  | fuel + 1 => do
     let res ←
       match forceMode with
-      | some m =>
-        forceMode := none
-        stepHtmlMode m st tok
+      | some m => stepHtmlMode m st tok
       | none =>
         if useHtmlRules st tok then
           stepHtmlMode st.mode st tok
         else
           handleForeignContent st tok
     match res with
-    | .done st' => return (false, st')
-    | .reprocess st' => st := st'
-    | .reprocessAs m st' =>
-      st := st'
-      forceMode := some m
-    | .stop st' => return (true, st')
-  return (false, st)
+    | .done st' => pure (false, st')
+    | .reprocess st' => dispatchTokenLoop st' tok none fuel
+    | .reprocessAs m st' => dispatchTokenLoop st' tok (some m) fuel
+    | .stop st' => pure (true, st')
 
-/-- Main pull loop driving Tokenizer + TreeBuilder together until EOF/stop. -/
-private def runTreeBuilder (stInit : TBState) : Except HtmlError TBState := do
-  let mut st := stInit
-  while true do
-    let (tok, tok') ← Tokenizer.nextToken st.tok st.allowCdata
-    st := { st with tok := tok' }
-    if st.ignoreNextLf then
-      st := { st with ignoreNextLf := false }
+/-- Dispatch one token through the tree builder (handling all `reprocess` transitions cleanly).
+    Returns `(shouldStop, newState)`. -/
+@[inline] private def dispatchToken (st : TBState) (tok : Token) : Except HtmlError (Bool × TBState) :=
+  dispatchTokenLoop st tok none 128
+
+/-- Main tail-recursive pull loop driving Tokenizer + TreeBuilder together until EOF/stop.
+    Strictly RC-1 linear in both `TBState` and `Tokenizer.State` (zero `ForInStep` allocations),
+    with a spec-identical bulk text-run fast path for `.inBody`/`.text` HTML text runs. -/
+private partial def runTreeBuilder (st : TBState) : Except HtmlError TBState := do
+  let cdata := st.allowCdata
+  -- Spec-identical bulk text fast path for HTML `inBody` (.data) and `text` (.rcdata/.rawtext/.scriptData)
+  if !cdata && !st.ignoreNextLf && !st.openElements.isEmpty then
+    if st.mode == .inBody && st.tok.mode == .data then
+      let tok0 := st.tok
+      let st0 := { st with tok := default }
+      let (runOpt, tok1) := tok0.takeTextRun true
+      let st1 := { st0 with tok := tok1 }
+      if let some (chunk, hasNonSpace) := runOpt then
+        let st2 ← st1.reconstructActiveFormatting
+        let st3 ← st2.insertText chunk
+        let st4 := if hasNonSpace then { st3 with framesetOk := false } else st3
+        return (← runTreeBuilder st4)
+      else
+        let tok0' := st1.tok
+        let st0' := { st1 with tok := default }
+        let (tok, tok') ← Tokenizer.nextToken tok0' false
+        let st2 := { st0' with tok := tok' }
+        let (stopped, st3) ← dispatchToken st2 tok
+        if stopped || tok == .eof then pure st3
+        else runTreeBuilder st3
+    else if st.mode == .text &&
+            (st.tok.mode == .rawtext || st.tok.mode == .scriptData || st.tok.mode == .rcdata) then
+      let stopAtAmp := st.tok.mode == .rcdata
+      let tok0 := st.tok
+      let st0 := { st with tok := default }
+      let (runOpt, tok1) := tok0.takeTextRun stopAtAmp
+      let st1 := { st0 with tok := tok1 }
+      if let some (chunk, _) := runOpt then
+        let st2 ← st1.insertText chunk
+        return (← runTreeBuilder st2)
+      else
+        let tok0' := st1.tok
+        let st0' := { st1 with tok := default }
+        let (tok, tok') ← Tokenizer.nextToken tok0' false
+        let st2 := { st0' with tok := tok' }
+        let (stopped, st3) ← dispatchToken st2 tok
+        if stopped || tok == .eof then pure st3
+        else runTreeBuilder st3
+    else
+      let tok0 := st.tok
+      let st0 := { st with tok := default }
+      let (tok, tok') ← Tokenizer.nextToken tok0 false
+      let st1 := { st0 with tok := tok' }
+      let (stopped, st2) ← dispatchToken st1 tok
+      if stopped || tok == .eof then pure st2
+      else runTreeBuilder st2
+  else
+    let tok0 := st.tok
+    let st0 := { st with tok := default }
+    let (tok, tok') ← Tokenizer.nextToken tok0 cdata
+    let st1 := { st0 with tok := tok' }
+    if st1.ignoreNextLf then
+      let st2 := { st1 with ignoreNextLf := false }
       if tok == .character '\n' then
-        continue
-    let (stopped, st') ← dispatchToken st tok
-    st := st'
-    if stopped || tok == .eof then
-      break
-  return st
+        runTreeBuilder st2
+      else
+        let (stopped, st3) ← dispatchToken st2 tok
+        if stopped || tok == .eof then pure st3
+        else runTreeBuilder st3
+    else
+      let (stopped, st2) ← dispatchToken st1 tok
+      if stopped || tok == .eof then pure st2
+      else runTreeBuilder st2
 
 /-! ### Frozen Public Entry Points (§5.3) -/
 

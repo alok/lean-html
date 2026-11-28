@@ -320,6 +320,33 @@ def init (input : String) (initialState : TokenizerState := .data)
 @[inline] def setMode (st : State) (m : TokenizerState) : State :=
   { st with mode := InternalState.ofPublic m }
 
+/-- Fast-path bulk scan for plain text in `.data`, `.rcdata`, `.rawtext`, or `.scriptData` states
+    when no pending tokens are queued. Stops before `<`, `\x00`, and (when `stopAtAmp = true`) `&`.
+    Always returns `State` so `Tokenizer.State` remains Perceus RC-1 linear. -/
+def takeTextRun (st : State) (stopAtAmp : Bool) : Option (String × Bool) × State :=
+  if st.pendingIdx < st.pending.size || st.eofEmitted || st.pos >= st.len then
+    (none, st)
+  else
+    let src := st.src
+    let len := st.len
+    let pos0 := st.pos
+    let (pos1, hasNonSpace) := Id.run do
+      let mut i := pos0
+      let mut nonSpace := false
+      while i < len do
+        let ch := String.Pos.Raw.get src ⟨i⟩
+        if ch == '<' || ch == '\x00' || (stopAtAmp && ch == '&') then
+          break
+        if !nonSpace && !(ch == ' ' || ch == '\n' || ch == '\t' || ch == '\x0C') then
+          nonSpace := true
+        i := i + ch.utf8Size
+      return (i, nonSpace)
+    if pos1 == pos0 then
+      (none, st)
+    else
+      let slice := String.Pos.Raw.extract src ⟨pos0⟩ ⟨pos1⟩
+      (some (slice, hasNonSpace), { st with pos := pos1 })
+
 @[inline] private def pushTok (st : State) (tok : Token) : State :=
   let arr := st.pending
   let st' := { st with pending := #[] }

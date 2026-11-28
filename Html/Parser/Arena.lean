@@ -196,6 +196,19 @@ def allocNode (st : TBState) (node : ArenaNode) : Except HtmlError (NodeId × TB
   let st' := { st with nodes := #[] }
   { st' with nodes := arr.set! nid node }
 
+/-- Mutate node `nid` strictly in-place by detaching both `st.nodes` AND slot `nid`
+    so inner `String` / `Array` fields keep refcount == 1 (zero O(n) copying!). -/
+@[noinline] def updateNodeInPlace (st : TBState) (nid : NodeId) (f : ArenaNode → ArenaNode) : TBState :=
+  let arr := st.nodes
+  let st1 := { st with nodes := #[] }
+  if nid >= arr.size then
+    { st1 with nodes := arr }
+  else
+    let cur := arr[nid]!
+    let arr1 := arr.set! nid (.comment "")
+    let updated := f cur
+    { st1 with nodes := arr1.set! nid updated }
+
 /-- Get the actual child-container `NodeId` for a parent node (for HTML `<template>`, its `templateContent` fragment!). -/
 @[inline] def containerId (st : TBState) (parentId : NodeId) : NodeId :=
   match st.nodes[parentId]? with
@@ -209,28 +222,66 @@ def allocNode (st : TBState) (node : ArenaNode) : Except HtmlError (NodeId × TB
   | some (.element _ _ _ ch _ _) => ch
   | _ => #[]
 
-/-- Set parent pointer of `childId` (if it is an element). -/
-def setParentPtr (st : TBState) (childId : NodeId) (newParent : Option NodeId) : TBState :=
-  match st.nodes[childId]? with
-  | some (.element tag ns attrs ch tc _) =>
-    st.setNode childId (.element tag ns attrs ch tc newParent)
-  | _ => st
+/-- Set parent pointer of `childId` (if it is an element) strictly in-place without closure allocation. -/
+@[noinline] def setParentPtr (st : TBState) (childId : NodeId) (newParent : Option NodeId) : TBState :=
+  let arr := st.nodes
+  let st1 := { st with nodes := #[] }
+  if childId >= arr.size then
+    { st1 with nodes := arr }
+  else
+    match arr[childId]! with
+    | .element tag ns attrs ch tc _ =>
+      let arr1 := arr.set! childId (.comment "")
+      { st1 with nodes := arr1.set! childId (.element tag ns attrs ch tc newParent) }
+    | _ =>
+      { st1 with nodes := arr }
 
-/-- Append `childId` to `targetContainer` (already resolved via `containerId` if needed). -/
-def appendChildRaw (st : TBState) (targetContainer childId : NodeId) : TBState :=
+/-- Append `childId` to `targetContainer` strictly in-place (O(1) amortized, refcount == 1, zero closure alloc). -/
+@[noinline] def appendChildRaw (st : TBState) (targetContainer childId : NodeId) : TBState :=
   let st1 := st.setParentPtr childId (some targetContainer)
-  match st1.nodes[targetContainer]? with
-  | some (.document ch) =>
-    let arr := st1.nodes
-    let st2 := { st1 with nodes := #[] }
-    let arr' := arr.set! targetContainer (.document (ch.push childId))
-    { st2 with nodes := arr' }
-  | some (.element tag ns attrs ch tc p) =>
-    let arr := st1.nodes
-    let st2 := { st1 with nodes := #[] }
-    let arr' := arr.set! targetContainer (.element tag ns attrs (ch.push childId) tc p)
-    { st2 with nodes := arr' }
-  | _ => st1
+  let arr := st1.nodes
+  let st2 := { st1 with nodes := #[] }
+  if targetContainer >= arr.size then
+    { st2 with nodes := arr }
+  else
+    let cur := arr[targetContainer]!
+    let arr1 := arr.set! targetContainer (.comment "")
+    let updated :=
+      match cur with
+      | .document ch => .document (ch.push childId)
+      | .element tag ns attrs ch tc p => .element tag ns attrs (ch.push childId) tc p
+      | other => other
+    { st2 with nodes := arr1.set! targetContainer updated }
+
+/-- Append a single character to text node `nid` strictly in-place (zero closure alloc, RC == 1). -/
+@[noinline] def appendCharToNode (st : TBState) (nid : NodeId) (c : Char) : TBState :=
+  let arr := st.nodes
+  let st1 := { st with nodes := #[] }
+  if nid >= arr.size then
+    { st1 with nodes := arr }
+  else
+    let cur := arr[nid]!
+    let arr1 := arr.set! nid (.comment "")
+    let updated :=
+      match cur with
+      | .text s => .text (s.push c)
+      | other => other
+    { st1 with nodes := arr1.set! nid updated }
+
+/-- Append a string chunk to text node `nid` strictly in-place (zero closure alloc, RC == 1). -/
+@[noinline] def appendStrToNode (st : TBState) (nid : NodeId) (chunk : String) : TBState :=
+  let arr := st.nodes
+  let st1 := { st with nodes := #[] }
+  if nid >= arr.size then
+    { st1 with nodes := arr }
+  else
+    let cur := arr[nid]!
+    let arr1 := arr.set! nid (.comment "")
+    let updated :=
+      match cur with
+      | .text s => .text (s ++ chunk)
+      | other => other
+    { st1 with nodes := arr1.set! nid updated }
 
 /-- Insert `childId` inside `targetContainer` immediately BEFORE `refChildId` (or append if not found). -/
 def insertBeforeRaw (st : TBState) (targetContainer childId refChildId : NodeId) : TBState :=
@@ -245,12 +296,10 @@ def insertBeforeRaw (st : TBState) (targetContainer childId refChildId : NodeId)
       out := out.push x
     if !inserted then out := out.push childId
     return out
-  match st1.nodes[targetContainer]? with
-  | some (.document ch) =>
-    st1.setNode targetContainer (.document (insertInArr ch))
-  | some (.element tag ns attrs ch tc p) =>
-    st1.setNode targetContainer (.element tag ns attrs (insertInArr ch) tc p)
-  | _ => st1
+  st1.updateNodeInPlace targetContainer fun
+    | .document ch => .document (insertInArr ch)
+    | .element tag ns attrs ch tc p => .element tag ns attrs (insertInArr ch) tc p
+    | other => other
 
 /-- Remove `childId` from `parentContainer`'s children array and clear its parent pointer. -/
 def removeChildRaw (st : TBState) (parentContainer childId : NodeId) : TBState :=
@@ -259,12 +308,10 @@ def removeChildRaw (st : TBState) (parentContainer childId : NodeId) : TBState :
     for x in ch do
       if x != childId then out := out.push x
     return out
-  let st1 :=
-    match st.nodes[parentContainer]? with
-    | some (.document ch) => st.setNode parentContainer (.document (filterOut ch))
-    | some (.element tag ns attrs ch tc p) =>
-      st.setNode parentContainer (.element tag ns attrs (filterOut ch) tc p)
-    | _ => st
+  let st1 := st.updateNodeInPlace parentContainer fun
+    | .document ch => .document (filterOut ch)
+    | .element tag ns attrs ch tc p => .element tag ns attrs (filterOut ch) tc p
+    | other => other
   st1.setParentPtr childId none
 
 /-- Detach `childId` from whatever parent currently holds it. -/
@@ -275,21 +322,22 @@ def detachNode (st : TBState) (childId : NodeId) : TBState :=
 
 /-- Merge attributes from `incoming` into element `nid` without overwriting existing attributes. -/
 def mergeMissingAttrs (st : TBState) (nid : NodeId) (incoming : Array Attr) : TBState :=
-  match st.nodes[nid]? with
-  | some (.element tag ns attrs ch tc p) =>
-    let merged := Id.run do
-      let mut out := attrs
-      for a in incoming do
-        let mut existsAttr := false
-        for e in out do
-          if e.name == a.name && e.ns == a.ns then
-            existsAttr := true
-            break
-        if !existsAttr && out.size < st.limits.maxAttributesPerElement then
-          out := out.push a
-      return out
-    st.setNode nid (.element tag ns merged ch tc p)
-  | _ => st
+  let maxAttrs := st.limits.maxAttributesPerElement
+  st.updateNodeInPlace nid fun
+    | .element tag ns attrs ch tc p =>
+      let merged := Id.run do
+        let mut out := attrs
+        for a in incoming do
+          let mut existsAttr := false
+          for e in out do
+            if e.name == a.name && e.ns == a.ns then
+              existsAttr := true
+              break
+          if !existsAttr && out.size < maxAttrs then
+            out := out.push a
+        return out
+      .element tag ns merged ch tc p
+    | other => other
 
 /-! ### Appropriate Place for Inserting a Node & Foster Parenting (§13.2.6.1) -/
 
@@ -303,36 +351,22 @@ abbrev InsertTarget := NodeId × Option NodeId
     tag == "table" || tag == "tbody" || tag == "tfoot" || tag == "thead" || tag == "tr"
   | _ => false
 
-/-- Compute the appropriate place for inserting a node per WHATWG §13.2.6.1 (including Foster Parenting). -/
-def appropriatePlace (st : TBState) (overrideTarget : Option NodeId := none) : InsertTarget := Id.run do
-  let target :=
-    match overrideTarget with
-    | some t => t
-    | none => st.openElements.back?.getD st.docId
-  if st.fosterParenting && st.isFosterTarget target then
-    -- Find last `template` and last `table` on stack of open elements
-    let mut lastTemplateIdx : Option Nat := none
-    let mut lastTableIdx : Option Nat := none
-    for i in [:st.openElements.size] do
-      let nid := st.openElements[i]!
-      if st.isHtmlTag nid "template" then lastTemplateIdx := some i
-      if st.isHtmlTag nid "table" then lastTableIdx := some i
-    match lastTemplateIdx, lastTableIdx with
-    | some ti, none =>
+/-- Slow path for foster parenting inside `appropriatePlace`. -/
+private def appropriatePlaceFoster (st : TBState) : InsertTarget := Id.run do
+  -- Find last `template` and last `table` on stack of open elements
+  let mut lastTemplateIdx : Option Nat := none
+  let mut lastTableIdx : Option Nat := none
+  for i in [:st.openElements.size] do
+    let nid := st.openElements[i]!
+    if st.isHtmlTag nid "template" then lastTemplateIdx := some i
+    if st.isHtmlTag nid "table" then lastTableIdx := some i
+  match lastTemplateIdx, lastTableIdx with
+  | some ti, none =>
+    return (st.containerId st.openElements[ti]!, none)
+  | some ti, some tabi =>
+    if ti > tabi then
       return (st.containerId st.openElements[ti]!, none)
-    | some ti, some tabi =>
-      if ti > tabi then
-        return (st.containerId st.openElements[ti]!, none)
-      else
-        let tableId := st.openElements[tabi]!
-        match st.elemParent? tableId with
-        | some p => return (p, some tableId)
-        | none =>
-          if tabi > 0 then
-            return (st.containerId st.openElements[tabi - 1]!, none)
-          else
-            return (st.containerId st.openElements[0]!, none)
-    | none, some tabi =>
+    else
       let tableId := st.openElements[tabi]!
       match st.elemParent? tableId with
       | some p => return (p, some tableId)
@@ -341,10 +375,28 @@ def appropriatePlace (st : TBState) (overrideTarget : Option NodeId := none) : I
           return (st.containerId st.openElements[tabi - 1]!, none)
         else
           return (st.containerId st.openElements[0]!, none)
-    | none, none =>
-      return (st.containerId (st.openElements[0]?.getD st.docId), none)
+  | none, some tabi =>
+    let tableId := st.openElements[tabi]!
+    match st.elemParent? tableId with
+    | some p => return (p, some tableId)
+    | none =>
+      if tabi > 0 then
+        return (st.containerId st.openElements[tabi - 1]!, none)
+      else
+        return (st.containerId st.openElements[0]!, none)
+  | none, none =>
+    return (st.containerId (st.openElements[0]?.getD st.docId), none)
+
+/-- Compute the appropriate place for inserting a node per WHATWG §13.2.6.1 (including Foster Parenting). -/
+@[noinline] def appropriatePlace (st : TBState) (overrideTarget : Option NodeId := none) : InsertTarget :=
+  let target :=
+    match overrideTarget with
+    | some t => t
+    | none => st.openElements.back?.getD st.docId
+  if st.fosterParenting && st.isFosterTarget target then
+    st.appropriatePlaceFoster
   else
-    return (st.containerId target, none)
+    (st.containerId target, none)
 
 /-- Insert a node at `InsertTarget`. -/
 def insertAtTarget (st : TBState) (tgt : InsertTarget) (childId : NodeId) : TBState :=
@@ -352,12 +404,10 @@ def insertAtTarget (st : TBState) (tgt : InsertTarget) (childId : NodeId) : TBSt
   | (container, none) => st.appendChildRaw container childId
   | (container, some refId) => st.insertBeforeRaw container childId refId
 
-/-- Insert a character at the appropriate place, coalescing into an immediately preceding text node in O(1)! -/
-def insertChar (st : TBState) (c : Char) : Except HtmlError TBState := do
-  let (container, beforeOpt) := st.appropriatePlace none
-  if container == st.docId then
-    -- Characters are never inserted directly into Document root
-    return st
+/-- Find the `NodeId` of an immediately preceding text node at `(container, beforeOpt)`, if any.
+    Marked `@[noinline]` so LCNF cannot retain a reference to `st.nodes` across subsequent in-place mutation. -/
+@[noinline] private def findPrevTextNode? (st : TBState) (container : NodeId) (beforeOpt : Option NodeId) :
+    Option NodeId :=
   let ch := st.nodeChildren container
   let prevId? : Option NodeId :=
     match beforeOpt with
@@ -371,17 +421,32 @@ def insertChar (st : TBState) (c : Char) : Except HtmlError TBState := do
   match prevId? with
   | some pid =>
     match st.nodes[pid]? with
-    | some (.text s) =>
-      -- Coalesce in-place (Perceus RC-1!)
-      let arr := st.nodes
-      let st1 := { st with nodes := #[] }
-      let arr' := arr.set! pid (.text (s.push c))
-      return { st1 with nodes := arr' }
-    | _ =>
-      let (nid, st1) ← st.allocNode (.text (String.singleton c))
-      return st1.insertAtTarget (container, beforeOpt) nid
+    | some (.text _) => some pid
+    | _ => none
+  | none => none
+
+/-- Insert a character at the appropriate place, coalescing into an immediately preceding text node in O(1)! -/
+def insertChar (st : TBState) (c : Char) : Except HtmlError TBState := do
+  let (container, beforeOpt) := st.appropriatePlace none
+  if container == st.docId then
+    return st
+  match findPrevTextNode? st container beforeOpt with
+  | some pid =>
+    return st.appendCharToNode pid c
   | none =>
     let (nid, st1) ← st.allocNode (.text (String.singleton c))
+    return st1.insertAtTarget (container, beforeOpt) nid
+
+/-- Insert a non-empty text chunk at the appropriate place, coalescing into an immediately preceding text node. -/
+def insertText (st : TBState) (chunk : String) : Except HtmlError TBState := do
+  let (container, beforeOpt) := st.appropriatePlace none
+  if container == st.docId then
+    return st
+  match findPrevTextNode? st container beforeOpt with
+  | some pid =>
+    return st.appendStrToNode pid chunk
+  | none =>
+    let (nid, st1) ← st.allocNode (.text chunk)
     return st1.insertAtTarget (container, beforeOpt) nid
 
 /-- Insert a comment node (either directly into `overrideTarget` or at the appropriate insertion place). -/
